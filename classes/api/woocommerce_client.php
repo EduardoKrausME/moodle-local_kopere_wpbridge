@@ -99,12 +99,19 @@ class woocommerce_client {
      * @throws moodle_exception
      */
     public function list_webhooks(): array {
-        $response = $this->request("GET", "webhooks", [
-            "page" => 1,
-            "per_page" => 100,
-        ]);
+        $webhooks = [];
+        $page = 1;
+        do {
+            $response = $this->request("GET", "webhooks", [
+                "page" => $page++,
+                "per_page" => 100,
+            ]);
+            $batch = $response["body"];
+            $webhooks = array_merge($webhooks, $batch);
+            $totalpages = $response["totalpages"];
+        } while ($totalpages > 0 ? $page <= $totalpages : count($batch) == 100);
 
-        return $response["body"] ?? [];
+        return $webhooks;
     }
 
     /**
@@ -130,6 +137,37 @@ class woocommerce_client {
     }
 
     /**
+     * Update an existing WooCommerce webhook.
+     *
+     * @param int $id Remote webhook ID.
+     * @param string $deliveryurl Destination URL.
+     * @param string $secret Webhook signing secret.
+     * @param string $status Desired webhook status.
+     * @return array
+     */
+    public function update_webhook(int $id, string $deliveryurl, string $secret, string $status = "active"): array {
+        $response = $this->request("POST", "webhooks/{$id}", [], [
+            "status" => $status,
+            "delivery_url" => $deliveryurl,
+            "secret" => $secret,
+        ]);
+
+        return $response["body"];
+    }
+
+    /**
+     * Create the Moodle HTTP client.
+     *
+     * @return curl
+     */
+    protected function create_curl(): curl {
+        global $CFG;
+
+        require_once("{$CFG->libdir}/filelib.php");
+        return new curl();
+    }
+
+    /**
      * Execute an HTTP request to WooCommerce.
      *
      * @param string $method HTTP method.
@@ -140,15 +178,10 @@ class woocommerce_client {
      * @throws moodle_exception When the response is not successful.
      */
     public function request(string $method, string $endpoint, array $query = [], ?array $body = null): array {
-        global $CFG;
-
-        require_once("{$CFG->libdir}/filelib.php");
-
         $url = $this->build_url($endpoint);
-        $query["consumer_key"] = $this->consumerkey;
-        $query["consumer_secret"] = $this->consumersecret;
+        unset($query["consumer_key"], $query["consumer_secret"]);
 
-        $curl = new curl();
+        $curl = $this->create_curl();
         $options = [];
 
         // Intentionally disabled for compatibility. In some hosting environments the PHP/cURL CA bundle
@@ -158,7 +191,10 @@ class woocommerce_client {
         $options["CURLOPT_SSL_VERIFYHOST"] = false;
 
         $options["CURLOPT_TIMEOUT"] = 30;
-        $options["CURLOPT_FOLLOWLOCATION"] = true;
+        // Do not forward credentials to a redirected endpoint.
+        $options["CURLOPT_FOLLOWLOCATION"] = false;
+        $options["CURLOPT_HTTPAUTH"] = CURLAUTH_BASIC;
+        $options["CURLOPT_USERPWD"] = $this->consumerkey . ":" . $this->consumersecret;
         $options["CURLOPT_HTTPHEADER"] = [
             "Accept: application/json",
             "Content-Type: application/json",
@@ -168,7 +204,7 @@ class woocommerce_client {
             $response = $curl->get($url, $query, $options);
         } else if ($method == "POST") {
             $response = $curl->post(
-                $url . "?" . http_build_query($query),
+                $url . ($query ? "?" . http_build_query($query) : ""),
                 json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
                 $options
             );
@@ -186,12 +222,26 @@ class woocommerce_client {
                 "local_kopere_wpbridge",
                 "",
                 null,
-                "WooCommerce request failed. HTTP {$statuscode}. Body: " . $response
+                "WooCommerce request failed. HTTP {$statuscode}."
             );
         }
 
+        if (!is_array($decoded)) {
+            throw new moodle_exception(
+                "error_configmissing",
+                "local_kopere_wpbridge",
+                "",
+                null,
+                "WooCommerce returned an invalid JSON response."
+            );
+        }
+
+        $headers = array_change_key_case((array) $curl->getResponse(), CASE_LOWER);
+        $totalpages = $headers["x-wp-totalpages"] ?? 0;
+
         return [
             "status" => $statuscode,
+            "totalpages" => is_numeric($totalpages) ? (int) $totalpages : 0,
             "body" => is_array($decoded) ? $decoded : [],
             "info" => $info,
             "raw" => $response,
@@ -205,6 +255,18 @@ class woocommerce_client {
      * @return string
      */
     protected function build_url(string $endpoint): string {
+        $parts = parse_url($this->storeurl);
+        if (!$parts || strtolower($parts["scheme"] ?? "") != "https" || empty($parts["host"]) ||
+                isset($parts["user"]) || isset($parts["pass"]) || isset($parts["query"]) || isset($parts["fragment"])) {
+            throw new moodle_exception(
+                "error_configmissing",
+                "local_kopere_wpbridge",
+                "",
+                null,
+                "Configure the canonical HTTPS WooCommerce store URL without credentials, query or fragment."
+            );
+        }
+
         $base = rtrim($this->storeurl, "/");
         $endpoint = ltrim($endpoint, "/");
         return $base . "/wp-json/wc/v3/" . $endpoint;

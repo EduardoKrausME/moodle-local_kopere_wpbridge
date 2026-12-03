@@ -27,6 +27,7 @@ namespace local_kopere_wpbridge\task;
 use coding_exception;
 use core\task\scheduled_task;
 use local_kopere_wpbridge\service\order_sync_service;
+use local_kopere_wpbridge\service\webhook_manager;
 use moodle_exception;
 
 /**
@@ -51,6 +52,11 @@ class sync_orders extends scheduled_task {
      * @throws coding_exception
      */
     public function execute(): void {
+        // Retry pending webhook migration without blocking order reconciliation.
+        if (webhook_manager::needs_synchronization()) {
+            webhook_manager::after_settings_save();
+        }
+
         $service = new order_sync_service();
         $service->sync_recent_completed_orders();
     }

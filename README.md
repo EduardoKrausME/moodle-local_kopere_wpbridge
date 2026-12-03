@@ -38,7 +38,15 @@ WooCommerce pushes order changes immediately to:
 
 `/local/kopere_wpbridge/webhooks.php`
 
-The complete URL, including the endpoint token, is shown on the plugin settings page. The request body must also contain a valid WooCommerce webhook HMAC signature.
+The complete URL, including the endpoint token, is shown on the plugin settings page. The request body must also contain a valid WooCommerce webhook HMAC signature generated using a separate signing secret.
+
+Existing webhooks are updated automatically when the scheduled task next runs. Pending webhook configuration is retried on subsequent runs; order polling remains available during migration. The original delivery URL is preserved. To rotate the signing secret independently, run from the Moodle installation root:
+
+```bash
+php local/kopere_wpbridge/cli/sync_webhooks.php --rotate
+```
+
+Run the same command without `--rotate` to repair a pending configuration using the current signing secret. Run CLI commands as the account used for Moodle cron.
 
 ### Scheduled reconciliation
 
@@ -94,7 +102,7 @@ Retries use exponential backoff starting at one minute and are capped at six hou
 
 Configure:
 
-- WooCommerce store URL;
+- Canonical HTTPS WooCommerce store URL (without redirects);
 - WooCommerce REST API consumer key;
 - WooCommerce REST API consumer secret.
 
@@ -107,6 +115,8 @@ The WooCommerce REST API key requires enough permission to read orders and manag
 The WooCommerce HTTP client intentionally disables cURL peer/host certificate verification.
 
 This is retained for compatibility with hosting environments where the PHP/cURL CA bundle fails to validate otherwise valid Let's Encrypt certificate chains even though browsers can access the same store normally. It is documented directly in `classes/api/woocommerce_client.php` so the reason is not mistaken for an accidental cURL configuration.
+
+REST API credentials use HTTP Basic authentication rather than URL parameters. Use the canonical HTTPS endpoint directly, because redirects are not followed. Disabling certificate verification still prevents authentication of the remote server; use trusted networks and correct the system CA bundle where possible.
 
 ## Administration
 

@@ -26,6 +26,7 @@ namespace local_kopere_wpbridge\service;
 
 use core\exception\coding_exception;
 use core\exception\moodle_exception;
+use core\lock\lock_config;
 use dml_exception;
 use Exception;
 use local_kopere_wpbridge\api\woocommerce_client;
@@ -84,7 +85,7 @@ class webhook_manager {
         try {
             $client = new woocommerce_client();
             $client->test_connection();
-            self::ensure_webhooks($client);
+            self::synchronize_webhooks($client);
 
             set_config("connectionstatus", "ok", "local_kopere_wpbridge");
             set_config(
@@ -94,6 +95,7 @@ class webhook_manager {
             );
             set_config("lasttesttime", time(), "local_kopere_wpbridge");
         } catch (Throwable $exception) {
+            set_config("webhookssynchronized", 0, "local_kopere_wpbridge");
             set_config("connectionstatus", "failed", "local_kopere_wpbridge");
             set_config(
                 "connectionmessage",
@@ -113,73 +115,112 @@ class webhook_manager {
      * @throws dml_exception
      */
     public static function verify_request_signature(string $rawbody, string $signature): bool {
-        $token = get_config("local_kopere_wpbridge", "webhooktoken");
+        $secret = (string) get_config("local_kopere_wpbridge", "webhooksecret");
+        $token = (string) get_config("local_kopere_wpbridge", "webhooktoken");
 
-        if ($token == "" || $signature == "") {
+        if ($secret == "" || $token == "" || hash_equals($token, $secret) || $signature == "") {
             return false;
         }
 
-        $expected = base64_encode(hash_hmac("sha256", $rawbody, $token, true));
+        $expected = base64_encode(hash_hmac("sha256", $rawbody, $secret, true));
         return hash_equals($expected, $signature);
     }
 
     /**
-     * Create required remote webhooks when they do not exist.
+     * Check whether webhook provisioning or migration is pending.
+     *
+     * @return bool
+     */
+    public static function needs_synchronization(): bool {
+        $secret = (string) get_config("local_kopere_wpbridge", "webhooksecret");
+        $token = (string) get_config("local_kopere_wpbridge", "webhooktoken");
+        return $secret == "" || $token == "" || hash_equals($token, $secret) ||
+            !get_config("local_kopere_wpbridge", "webhookssynchronized");
+    }
+
+    /**
+     * Provision or update webhooks, optionally rotating the signing secret.
+     *
+     * The local secret is persisted before contacting WooCommerce so a partial
+     * remote failure can be retried with the same secret. Legacy signatures are
+     * never accepted while migration is pending.
      *
      * @param woocommerce_client $client API client.
+     * @param bool $rotate Whether to rotate the signing secret.
      * @return void
-     * @throws RandomException
-     * @throws Exception
-     * @throws coding_exception
-     * @throws dml_exception
-     * @throws moodle_exception
      */
-    protected static function ensure_webhooks(woocommerce_client $client): void {
-        $webhooks = $client->list_webhooks();
-        $deliveryurl = self::get_webhook_url();
-        $secret = self::ensure_token();
+    public static function synchronize_webhooks(woocommerce_client $client, bool $rotate = false): void {
+        $factory = lock_config::get_lock_factory("local_kopere_wpbridge");
+        $lock = $factory->get_lock("webhook_configuration", 30);
+        if (!$lock) {
+            throw new moodle_exception("error_locktimeout", "local_kopere_wpbridge");
+        }
 
-        $topics = [
-            "order.created",
-            "order.updated",
-        ];
-
-        foreach ($topics as $topic) {
-            if (self::has_webhook($webhooks, $topic, $deliveryurl)) {
-                continue;
+        try {
+            set_config("webhookssynchronized", 0, "local_kopere_wpbridge");
+            $token = self::ensure_token();
+            $secret = (string) get_config("local_kopere_wpbridge", "webhooksecret");
+            if ($rotate || $secret == "" || hash_equals($token, $secret)) {
+                $secret = bin2hex(random_bytes(32));
+                set_config("webhooksecret", $secret, "local_kopere_wpbridge");
             }
 
-            $created = $client->create_webhook(
-                "Moodle " . $topic,
-                $topic,
-                $deliveryurl,
-                $secret
-            );
-
-            $configkey = "webhookid_" . str_replace(".", "_", $topic);
-            set_config($configkey, ($created["id"] ?? 0), "local_kopere_wpbridge");
+            self::ensure_webhooks($client, $secret);
+            set_config("webhookssynchronized", 1, "local_kopere_wpbridge");
+        } finally {
+            $lock->release();
         }
     }
 
     /**
-     * Check if the exact webhook already exists.
+     * Reconcile the required webhooks without creating duplicates on migration.
      *
-     * @param array $webhooks Existing webhooks.
-     * @param string $topic Topic to search for.
-     * @param string $deliveryurl Delivery URL to search for.
-     * @return bool
+     * @param woocommerce_client $client API client.
+     * @param string $secret Independent signing secret.
+     * @return void
      */
-    protected static function has_webhook(array $webhooks, string $topic, string $deliveryurl): bool {
-        foreach ($webhooks as $webhook) {
-            $webhooktopic = $webhook["topic"] ?? "";
-            $webhookurl = $webhook["delivery_url"] ?? "";
-            $status = $webhook["status"] ?? "";
+    protected static function ensure_webhooks(woocommerce_client $client, string $secret): void {
+        $webhooks = $client->list_webhooks();
+        $deliveryurl = self::get_webhook_url();
 
-            if ($webhooktopic == $topic && $webhookurl == $deliveryurl && $status != "disabled") {
-                return true;
+        foreach (["order.created", "order.updated"] as $topic) {
+            $id = 0;
+            $matching = [];
+            foreach ($webhooks as $webhook) {
+                if (($webhook["topic"] ?? "") != $topic || ($webhook["delivery_url"] ?? "") != $deliveryurl) {
+                    continue;
+                }
+
+                $remoteid = (int) ($webhook["id"] ?? 0);
+                if ($remoteid <= 0) {
+                    throw new moodle_exception("error_configmissing", "local_kopere_wpbridge");
+                }
+
+                $matching[$remoteid] = $webhook["status"] ?? "disabled";
+                if (!$id || $matching[$remoteid] == "active") {
+                    $id = $remoteid;
+                }
             }
-        }
 
-        return false;
+            foreach ($matching as $remoteid => $status) {
+                // Restore one required webhook if none is active; do not reactivate inactive duplicates.
+                $status = $remoteid == $id ? "active" : $status;
+                $updated = $client->update_webhook($remoteid, $deliveryurl, $secret, $status);
+                if ((int) ($updated["id"] ?? 0) != $remoteid) {
+                    throw new moodle_exception("error_configmissing", "local_kopere_wpbridge");
+                }
+            }
+
+            if (!$id) {
+                $created = $client->create_webhook("Moodle " . $topic, $topic, $deliveryurl, $secret);
+                $id = (int) ($created["id"] ?? 0);
+                if ($id <= 0) {
+                    throw new moodle_exception("error_configmissing", "local_kopere_wpbridge");
+                }
+            }
+
+            $configkey = "webhookid_" . str_replace(".", "_", $topic);
+            set_config($configkey, $id, "local_kopere_wpbridge");
+        }
     }
 }
